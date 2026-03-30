@@ -1,39 +1,11 @@
 import productModel from "../models/product.model.js";
 import gameSessionModel from "../models/gameSession.model.js";
 import messageModel from "../models/message.model.js";
+import { generateAIResponse } from "../services/ai.service.js";
 
 function extractOffer(message) {
   const number = message.match(/\d+/);
   return number ? parseInt(number[0]) : null;
-}
-
-function getSellerResponse(userOffer, session) {
-  const { minPrice, currentPrice } = session;
-
-  if (userOffer >= currentPrice) {
-    return {
-      text: `Deal accepted at ₹${userOffer}`,
-      price: userOffer,
-      deal: true,
-    };
-  }
-
-  if (userOffer < minPrice) {
-    return {
-      text: `That's too low. I can't go below ₹${minPrice}`,
-      price: currentPrice - 20,
-    };
-  }
-
-  const newPrice = Math.max(
-    userOffer + 50,
-    currentPrice - Math.floor(Math.random() * 40),
-  );
-
-  return {
-    text: `I can offer it for ₹${newPrice}`,
-    price: newPrice,
-  };
 }
 
 export const startGame = async (req, res) => {
@@ -109,7 +81,43 @@ export const sendMessage = async (req, res) => {
       offerPrice: userOffer,
     });
 
-    const aiResponse = getSellerResponse(userOffer, session);
+    if (session.currentRound > session.maxRounds) {
+      return res.status(400).json({
+        message: "Game already finished",
+      });
+    }
+
+    const isLastRound = session.currentRound === session.maxRounds;
+
+    let aiResponse;
+
+    if (isLastRound) {
+      if (userOffer && userOffer >= session.minPrice) {
+        aiResponse = {
+          text: `Alright, final offer accepted at ₹${userOffer}`,
+          price: userOffer,
+          deal: true,
+        };
+      } else {
+        aiResponse = {
+          text: `Sorry, I can't go that low. This was my final offer.`,
+          price: session.currentPrice,
+          deal: false,
+          endGame: true,
+        };
+      }
+    } else {
+      aiResponse = await generateAIResponse({
+        userMessage: message,
+        session,
+      });
+    }
+
+    if (!aiResponse.price) {
+      aiResponse.price = session.currentPrice - 20;
+    }
+
+    aiResponse.price = Math.max(session.minPrice, aiResponse.price);
 
     session.currentPrice = aiResponse.price;
     session.currentRound += 1;
@@ -117,7 +125,19 @@ export const sendMessage = async (req, res) => {
     if (aiResponse.deal) {
       session.status = "won";
       session.finalPrice = aiResponse.price;
-      session.score = session.targetPrice - aiResponse.price;
+      session.score = Math.max(0, session.targetPrice - aiResponse.price);
+      session.endedAt = new Date();
+    }
+
+    if (aiResponse.endGame) {
+      session.status = "lost";
+      session.finalPrice = session.currentPrice;
+
+      session.score = Math.max(
+        0,
+        session.basePrice ? session.basePrice - session.finalPrice : 0,
+      );
+
       session.endedAt = new Date();
     }
 
@@ -135,6 +155,8 @@ export const sendMessage = async (req, res) => {
       userMessage: userMsg,
       aiMessage: aiMsg,
       session,
+      isLastRound,
+      roundsLeft: session.maxRounds - session.currentRound
     });
   } catch (error) {
     res.status(500).json({
@@ -199,21 +221,21 @@ export const endGame = async (req, res) => {
 
 export const getLeaderboard = async (req, res) => {
   try {
-    const leaderboard = await gameSessionModel.find({
-      status: "won"
-    })
-      .sort({ finalPrice: 1 }) 
+    const leaderboard = await gameSessionModel
+      .find({
+        status: "won",
+      })
+      .sort({ finalPrice: 1 })
       .limit(10)
       .populate("user", "username");
 
     res.status(200).json({
-      leaderboard
+      leaderboard,
     });
-
   } catch (error) {
     res.status(500).json({
       message: "Server error",
-      error: error.message
+      error: error.message,
     });
   }
 };
